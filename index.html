@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>문서 뷰어</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--ink:#1c2230;--mute:#6b7385;--line:#e1e4ea;--accent:#2f5bea;--accent2:#e8eefe}
+@media (prefers-color-scheme:dark){:root{--bg:#14171d;--card:#1d222b;--ink:#e8ebf1;--mute:#98a1b3;--line:#2c3340;--accent:#7b9bff;--accent2:#232c47}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 -apple-system,"Malgun Gothic","Apple SD Gothic Neo","Noto Sans KR",sans-serif}
+header{display:flex;gap:12px;align-items:center;padding:12px 16px;background:var(--card);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5;flex-wrap:wrap}
+header h1{font-size:17px;margin:0;margin-right:auto}
+button,.btn{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--ink);padding:7px 14px;border-radius:8px;cursor:pointer}
+button.primary,.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button:disabled{opacity:.45;cursor:not-allowed}
+main{display:grid;grid-template-columns:240px 1fr;min-height:calc(100vh - 58px)}
+aside{border-right:1px solid var(--line);padding:12px;background:var(--card);overflow:auto}
+aside .item{padding:9px 10px;border-radius:8px;cursor:pointer;display:flex;gap:8px;align-items:center;word-break:break-all;font-size:14px}
+aside .item:hover{background:var(--bg)}aside .item.on{background:var(--accent2);color:var(--accent);font-weight:600}
+aside .tag{font-size:11px;background:var(--bg);color:var(--mute);padding:1px 6px;border-radius:5px;flex:none}
+#stage{padding:20px;overflow:auto}
+#drop{border:2px dashed var(--line);border-radius:14px;padding:70px 20px;text-align:center;color:var(--mute);background:var(--card)}
+#drop.over{border-color:var(--accent);background:var(--accent2)}
+#drop b{display:block;font-size:19px;color:var(--ink);margin-bottom:6px}
+#doc{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:32px 40px;max-width:900px;margin:0 auto;overflow:auto}
+#doc img{max-width:100%}#doc table{border-collapse:collapse;margin:10px 0}
+#doc td,#doc th{border:1px solid var(--line);padding:4px 8px;font-size:13px;vertical-align:top}
+#doc h2.sheet{font-size:15px;margin:22px 0 6px;color:var(--accent)}
+.slide{border:1px solid var(--line);border-radius:10px;padding:20px 24px;margin:0 0 16px;aspect-ratio:16/9;overflow:hidden;background:#fff;color:#111;page-break-inside:avoid;position:relative}
+.slide .n{position:absolute;right:12px;bottom:8px;font-size:12px;color:#999}
+.slide p{margin:.25em 0}.slide .t{font-size:1.35em;font-weight:700;margin-bottom:.5em}
+.note{background:var(--accent2);color:var(--ink);border-radius:10px;padding:12px 16px;margin:0 auto 14px;max-width:900px;font-size:14px}
+iframe{width:100%;height:calc(100vh - 110px);border:1px solid var(--line);border-radius:10px;background:#fff}
+@media (max-width:760px){main{grid-template-columns:1fr}aside{border-right:0;border-bottom:1px solid var(--line);max-height:160px}#doc{padding:18px}}
+@media print{
+  header,aside,.note,#drop{display:none!important}
+  body,#stage{background:#fff;padding:0;color:#000}main{display:block}
+  #doc{border:0;max-width:none;padding:0;border-radius:0;color:#000}
+  .slide{break-inside:avoid;border:0;aspect-ratio:auto;height:auto;min-height:0}
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>📄 문서 뷰어 · PDF 변환</h1>
+  <label class="btn">파일 열기<input id="pick" type="file" multiple hidden accept=".docx,.pptx,.xlsx,.xls,.csv,.hwpx,.hwp,.pdf,.txt,.md"></label>
+  <button id="save" class="primary" disabled>PDF로 저장</button>
+</header>
+<main>
+  <aside id="list"><div style="color:var(--mute);font-size:13px">열어 둔 파일이 여기에 표시됩니다</div></aside>
+  <section id="stage">
+    <div id="drop"><b>파일을 여기로 끌어다 놓으세요</b>docx · pptx · xlsx/csv · hwpx · pdf · txt<br>
+    <small>파일은 내 브라우저 안에서만 처리되며 어디에도 업로드되지 않습니다</small></div>
+    <div id="out"></div>
+  </section>
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script>
+const $=s=>document.querySelector(s), out=$('#out'), list=$('#list'), saveBtn=$('#save');
+const files=[]; let cur=-1, blobUrl=null;
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const ext=n=>(n.split('.').pop()||'').toLowerCase();
+
+function note(msg){return `<div class="note">${msg}</div>`}
+
+async function render(f){
+  if(blobUrl){URL.revokeObjectURL(blobUrl);blobUrl=null}
+  const e=ext(f.name), buf=await f.arrayBuffer();
+  try{
+    if(e==='pdf'){
+      blobUrl=URL.createObjectURL(new Blob([buf],{type:'application/pdf'}));
+      return `<iframe src="${blobUrl}" title="${esc(f.name)}"></iframe>`;
+    }
+    if(e==='docx'){
+      const r=await mammoth.convertToHtml({arrayBuffer:buf});
+      return `<div id="doc">${r.value}</div>`;
+    }
+    if(e==='xlsx'||e==='xls'||e==='csv'){
+      const wb=XLSX.read(buf,{type:'array'});
+      return `<div id="doc">`+wb.SheetNames.map(n=>`<h2 class="sheet">${esc(n)}</h2>`+XLSX.utils.sheet_to_html(wb.Sheets[n],{header:'',footer:''}).replace(/<\/?(html|body|head)[^>]*>/g,'')).join('')+`</div>`;
+    }
+    if(e==='pptx') return await pptx(buf);
+    if(e==='hwpx') return await hwpx(buf);
+    if(e==='hwp') return note('⚠️ 구형 <b>.hwp</b>는 브라우저에서 정확히 읽기 어렵습니다. 한글에서 <b>다른 이름으로 저장 → .hwpx 또는 PDF</b>로 저장한 뒤 열어 주세요.');
+    if(e==='txt'||e==='md') return `<div id="doc"><pre style="white-space:pre-wrap;font:inherit">${esc(new TextDecoder().decode(buf))}</pre></div>`;
+    return note('지원하지 않는 형식입니다: .'+esc(e));
+  }catch(err){return note('⚠️ 파일을 읽지 못했습니다: '+esc(err.message))}
+}
+
+async function pptx(buf){
+  const z=await JSZip.loadAsync(buf);
+  const names=Object.keys(z.files).filter(n=>/^ppt\/slides\/slide\d+\.xml$/.test(n)).sort((a,b)=>a.match(/\d+/)[0]-b.match(/\d+/)[0]);
+  let html=note('슬라이드의 <b>텍스트 위주 미리보기</b>입니다. 디자인까지 그대로 필요하면 PowerPoint에서 PDF로 저장하세요.');
+  for(let i=0;i<names.length;i++){
+    const x=new DOMParser().parseFromString(await z.file(names[i]).async('string'),'text/xml');
+    const paras=[...x.getElementsByTagName('a:p')].map(p=>[...p.getElementsByTagName('a:t')].map(t=>t.textContent).join('')).filter(Boolean);
+    html+=`<div class="slide"><div class="t">${esc(paras[0]||'(제목 없음)')}</div>${paras.slice(1).map(p=>`<p>${esc(p)}</p>`).join('')}<span class="n">${i+1}</span></div>`;
+  }
+  return `<div id="doc" style="background:transparent;border:0;padding:0">${html}</div>`;
+}
+
+async function hwpx(buf){
+  const z=await JSZip.loadAsync(buf);
+  const secs=Object.keys(z.files).filter(n=>/Contents\/section\d+\.xml$/.test(n)).sort();
+  let html='';
+  for(const s of secs){
+    const x=new DOMParser().parseFromString(await z.file(s).async('string'),'text/xml');
+    [...x.getElementsByTagName('hp:p')].forEach(p=>{
+      const t=[...p.getElementsByTagName('hp:t')].map(n=>n.textContent).join('');
+      if(t.trim()) html+=`<p>${esc(t)}</p>`;
+    });
+  }
+  return `<div id="doc">${note('표·이미지는 빠지고 <b>본문 텍스트</b> 위주로 보입니다.')}${html||'(본문 없음)'}</div>`;
+}
+
+async function show(i){
+  cur=i; const f=files[i];
+  document.querySelectorAll('.item').forEach((el,k)=>el.classList.toggle('on',k===i));
+  $('#drop').style.display='none';
+  out.innerHTML='<div class="note">불러오는 중…</div>';
+  out.innerHTML=await render(f);
+  saveBtn.disabled=false;
+  saveBtn.textContent=ext(f.name)==='pdf'?'PDF 인쇄/저장':'PDF로 저장';
+  document.title=f.name.replace(/\.[^.]+$/,'');   // 인쇄 시 PDF 파일명이 됨
+}
+function add(fl){
+  [...fl].forEach(f=>files.push(f));
+  list.innerHTML=files.map((f,i)=>`<div class="item" data-i="${i}"><span class="tag">${esc(ext(f.name))}</span>${esc(f.name)}</div>`).join('');
+  list.querySelectorAll('.item').forEach(el=>el.onclick=()=>show(+el.dataset.i));
+  show(files.length-fl.length);
+}
+$('#pick').onchange=e=>{if(e.target.files.length)add(e.target.files);e.target.value=''};
+saveBtn.onclick=()=>{
+  if(ext(files[cur].name)==='pdf'){const fr=out.querySelector('iframe');fr&&fr.contentWindow.print();return}
+  window.print();   // 인쇄창에서 '대상: PDF로 저장' 선택
+};
+['dragover','dragenter'].forEach(t=>document.addEventListener(t,e=>{e.preventDefault();$('#drop').classList.add('over')}));
+['dragleave','drop'].forEach(t=>document.addEventListener(t,e=>{e.preventDefault();$('#drop').classList.remove('over')}));
+document.addEventListener('drop',e=>{if(e.dataTransfer.files.length)add(e.dataTransfer.files)});
+</script>
+</body>
+</html>
