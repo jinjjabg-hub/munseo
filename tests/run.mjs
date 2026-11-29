@@ -1,4 +1,4 @@
-// 브라우저(Chromium)로 앱을 실제로 열어 보는 시험. 사용: npm run build && node tests/run.mjs [필터]
+// 브라우저(Chromium)로 앱을 실제로 열어 보는 시험. 사용: npm run build && node tests/run.mjs [필터,필터…]
 // 폰 화면 크기 + 터치로 에뮬레이트하고, 결과를 test-results/report.md 에 표로 저장한다.
 import http from 'node:http';
 import fs from 'node:fs';
@@ -8,6 +8,8 @@ import { chromium } from 'playwright-core';
 const ROOT = path.resolve(import.meta.dirname, '..');
 const WWW = path.join(ROOT, 'www');
 const FIX = path.join(ROOT, 'tests/.cache/fixtures');
+// 저장소에 함께 있는 합성 한글 시험 파일 (tools/make-hwp-fixtures.mjs). 어느 PC·CI에서도 같은 시험이 돈다
+const HWPF = path.join(ROOT, 'tests/hwp-fixtures');
 const OUT = path.join(ROOT, 'test-results');
 fs.mkdirSync(OUT, { recursive: true });
 const filter = process.argv[2];
@@ -23,7 +25,7 @@ const server = http.createServer((req, res) => {
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const ORIGIN = `http://127.0.0.1:${server.address().port}`;
 
-const exe = fs.readdirSync('/opt/pw-browsers').filter((d) => /^chromium-\d+$/.test(d)).flatMap((d) => [`/opt/pw-browsers/${d}/chrome-linux/chrome`, `/opt/pw-browsers/${d}/chrome-linux64/chrome`]).find((p) => fs.existsSync(p));
+const exe = !fs.existsSync('/opt/pw-browsers') ? undefined : fs.readdirSync('/opt/pw-browsers').filter((d) => /^chromium-\d+$/.test(d)).flatMap((d) => [`/opt/pw-browsers/${d}/chrome-linux/chrome`, `/opt/pw-browsers/${d}/chrome-linux64/chrome`]).find((p) => fs.existsSync(p));
 const browser = await chromium.launch({ executablePath: exe, args: ['--no-sandbox', '--disable-gpu'] });
 
 const rows = [];
@@ -81,7 +83,9 @@ async function pdfText(file) {
 
 const shot = (page, name) => page.screenshot({ path: path.join(OUT, name + '.png') });
 const rec = (area, item, pass, detail) => { rows.push({ area, item, pass, detail }); console.log(`${pass ? 'PASS' : 'FAIL'}  ${area} | ${item} | ${detail}`); };
-const want = (area) => !filter || area.includes(filter);
+// 필터: 쉼표로 여러 개. 시험 이름과 똑같으면 그 시험만(예: HWP 는 HWPX 제외), 아니면 이름에 포함된 시험 모두
+const filters = filter ? filter.split(',') : [];
+const want = (area) => !filters.length || filters.some((f) => (tests[f] ? f === area : area.includes(f)));
 
 // ---------------- 시험들 ----------------
 const tests = {
@@ -237,32 +241,60 @@ const tests = {
 
   async 'HWP'() {
     const { page } = await newPage();
-    const dir = path.join(FIX, 'hwp');
-    const files = fs.readdirSync(dir).filter((f) => f.endsWith('.hwp')).sort();
-    let ok = 0, fail = [];
-    for (const f of files) {
-      if (f.includes('catalogue')) continue;
-      const s = await openFile(page, path.join(dir, f));
-      if (!s.error && s.text.trim().length > 0) ok++; else fail.push(f + ':' + (s.error || '빈 화면'));
+    const cases = [
+      ['basic.hwp', ['한글 합성 문서 첫 문단', '두 번째 구역의 문단', 'END-OF-BASIC'], '압축 본문 + 구역 2개'],
+      ['uncompressed.hwp', ['압축하지 않은 한글 문서', 'END-OF-PLAIN'], '압축 안 한 본문'],
+      ['table.hwp', ['표 앞 글자', '병합된 머리칸', '세로 병합', '칸3-3', 'END-OF-TABLE'], '표 글자'],
+      ['objects.hwp', ['머리말 글자', '각주 내용입니다', 'a over b', '글상자 안 글자', '꼬리말 글자', 'END-OF-OBJECTS'], '머리말·꼬리말·각주·수식·글상자'],
+      ['picture.hwp', ['그림 앞 문단', 'END-OF-PICTURE'], '그림이 있는 문서'],
+      ['truncated-body.hwp', ['END-OF-TRUNCATED'], '본문이 잘린 문서도 읽을 수 있는 데까지'],
+    ];
+    for (const [f, want, label] of cases) {
+      const s = await openFile(page, path.join(HWPF, f));
+      const miss = want.filter((w) => !s.text.includes(w));
+      rec('HWP', label, !s.error && miss.length === 0, s.error || (miss.length ? `안 보임: ${miss.join(', ')}` : `${s.perf.openMs}ms`));
     }
-    rec('HWP', `실제 .hwp ${files.length - 1}개 화면 표시`, fail.length === 0, `${ok}개 성공` + (fail.length ? ` / 실패: ${fail.slice(0, 5).join(', ')}` : ''));
-    const big = path.join(dir, files.find((f) => f.includes('catalogue')));
-    const s = await openFile(page, big, 60000);
-    rec('HWP', '13.7MB 한글 문서(catalogue)', !s.error, s.error || `열기 ${s.perf.openMs}ms, 글자 ${s.text.length}`);
-    await openFile(page, path.join(dir, files.find((f) => f.endsWith('naver_details_career_resume.hwp'))));
-    await shot(page, 'hwp-resume');
-    await openFile(page, path.join(dir, files.find((f) => f.endsWith('kaist_kaist-585.hwp'))));
-    await shot(page, 'hwp-kaist585');
+    // 표 구조: 3×3, 가로 병합 1칸(colspan 2), 세로 병합 1칸(rowspan 2)
+    await openFile(page, path.join(HWPF, 'table.hwp'));
+    const t = await page.evaluate(() => {
+      const tb = document.querySelectorAll('.hw-doc table');
+      const cells = [...document.querySelectorAll('.hw-doc td')];
+      return { tables: tb.length, cells: cells.length, cs2: cells.filter((c) => c.colSpan === 2).length, rs2: cells.filter((c) => c.rowSpan === 2).length };
+    });
+    rec('HWP', '표 칸 병합 (가로·세로)', t.tables === 1 && t.cells === 7 && t.cs2 === 1 && t.rs2 === 1, JSON.stringify(t));
+    await shot(page, 'hwp-table');
+    // 꼬리말은 문서 끝에
+    await openFile(page, path.join(HWPF, 'objects.hwp'));
+    const order = await page.evaluate(() => { const x = document.querySelector('.hw-doc').innerText; return x.indexOf('꼬리말 글자') > x.indexOf('END-OF-OBJECTS'); });
+    rec('HWP', '꼬리말이 문서 끝에 나옴', order, order ? '끝' : '앞에 나옴');
+    await shot(page, 'hwp-objects');
+    // 큰 문서 (문단 2만 개 + 표 200개)
+    const b = await openFile(page, path.join(HWPF, 'big.hwp'), 60000);
+    const bigEnd = b.error ? false : await page.waitForFunction(() => /END-OF-BIG/.test(document.querySelector('.hw-doc')?.textContent || ''), null, { timeout: 30000 }).then(() => true, () => false);
+    rec('HWP', '큰 한글 문서(문단 2만·표 200) 열기', !b.error && b.perf.openMs < 5000 && bigEnd, b.error || `열기 ${b.perf.openMs}ms, 끝까지 ${bigEnd ? '표시' : '안 보임'}`);
+
+    // 실제 .hwp (선택): test-files/ 나 REAL_HWP_DIR 에 넣어 둔 개인 문서가 있을 때만 돈다
+    const dir = path.join(FIX, 'hwp');
+    const files = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.toLowerCase().endsWith('.hwp')).sort() : [];
+    if (files.length) {
+      let ok = 0; const fail = [];
+      for (const f of files) {
+        const s = await openFile(page, path.join(dir, f), 60000);
+        if (!s.error && s.text.trim().length > 0) ok++; else fail.push(f + ':' + (s.error || '빈 화면'));
+      }
+      rec('HWP', `실제 .hwp ${files.length}개 화면 표시 (개인 샘플)`, fail.length === 0, `${ok}개 성공` + (fail.length ? ` / 실패: ${fail.slice(0, 5).join(', ')}` : ''));
+    } else console.log('  (실제 .hwp 샘플 없음: test-files/ 에 넣으면 같이 시험합니다)');
     await page.context().close();
   },
 
   async '오류'() {
     const { page } = await newPage();
     const cases = [
-      ['encrypted.hwp', /암호/, '암호 한글(.hwp)'],
-      ['distribution.hwp', /배포용/, '배포용 한글(.hwp)'],
+      [path.join(HWPF, 'encrypted.hwp'), /암호/, '암호 한글(.hwp)'],
+      [path.join(HWPF, 'distribution.hwp'), /배포용/, '배포용 한글(.hwp)'],
+      [path.join(HWPF, 'drm.hwp'), /DRM/, 'DRM 한글(.hwp)'],
       ['encrypted.docx', /암호/, '암호 워드(.docx)'],
-      ['garbage.hwp', /손상|형식/, '깨진 .hwp'],
+      [path.join(HWPF, 'garbage.hwp'), /손상|형식/, '깨진 .hwp'],
       ['garbage.pdf', /손상|읽을 수/, '깨진 .pdf'],
       ['garbage.xlsx', /손상|읽을 수/, '깨진 .xlsx'],
       ['truncated.docx', /손상|읽을 수/, '잘린 .docx'],
@@ -270,9 +302,9 @@ const tests = {
       ['unknown.xyz', /지원하지 않아요: \.xyz/, '지원 안 하는 형식(.xyz)'],
     ];
     for (const [f, re, label] of cases) {
-      const s = await openFile(page, path.join(FIX, f));
+      const s = await openFile(page, path.isAbsolute(f) ? f : path.join(FIX, f));
       rec('오류', label, !!s.error && re.test(s.error), s.error || '오류 없음');
-      if (f === 'encrypted.hwp') await shot(page, 'err-hwp-encrypted');
+      if (f.endsWith('encrypted.hwp')) await shot(page, 'err-hwp-encrypted');
     }
     await page.context().close();
   },
@@ -290,11 +322,13 @@ const tests = {
       ['real-embedded-simple-2007.ppt', /Embedded Objects/, /simple harmless ASCII/, '실제 MS파워포인트 .ppt'],
       ['real-sample_with_vba.ppt', /PPT VBA TEST/, /./, '실제 .ppt (매크로 포함)'],
     ];
-    for (const [f, a, b, label] of cases) {
+    // real-* 는 원 개발자 PC(/tmp/claude-0/real-old)에서만 복사되는 외부 샘플이라, 없으면 건너뛴다
+    const have = (f) => fs.existsSync(path.join(FIX, f)) || (console.log(`  (건너뜀: ${f} 없음)`), false);
+    for (const [f, a, b, label] of cases.filter(([f]) => have(f))) {
       const s = await openFile(page, path.join(FIX, f));
       rec('옛형식', label, !s.error && a.test(s.text) && b.test(s.text), s.error || `${f} · ${s.text.replace(/\s+/g, ' ').slice(0, 60)}`);
     }
-    for (const [f, label] of [['real-encrypted.doc', '암호 .doc'], ['real-encrypted.ppt', '암호 .ppt']]) {
+    for (const [f, label] of [['real-encrypted.doc', '암호 .doc'], ['real-encrypted.ppt', '암호 .ppt']].filter(([f]) => have(f))) {
       const s = await openFile(page, path.join(FIX, f));
       rec('암호', `${label} → 안내 문구`, !!s.error && /암호/.test(s.error), s.error || '오류 없음');
     }
@@ -367,8 +401,7 @@ const tests = {
     rec('검색', '워드: 없는 글자 → 0건', r.count === 0, `${r.count}건`);
     await shot(page, 'search-docx');
     // 한글(hwp) — 표 안 글자도
-    const hdir = path.join(FIX, 'hwp');
-    await openFile(page, path.join(hdir, fs.readdirSync(hdir).find((f) => f.endsWith('kaist_kaist-585.hwp'))));
+    await openFile(page, path.join(HWPF, 'table.hwp'));
     const hwpText = await page.evaluate(() => document.querySelector('.hw-doc td')?.innerText || '');
     r = await find(hwpText.trim().slice(0, 3));
     rec('검색', '한글: 표 안 글자 찾기', r.count >= 1, `"${hwpText.trim().slice(0, 3)}" ${r.count}건`);
@@ -407,7 +440,7 @@ const tests = {
   async 'PDF저장'() {
     const { page } = await newPage({ viewport: { width: 1000, height: 900 } });
     const grab = async (file, name, checks) => {
-      await openFile(page, path.join(FIX, file), 120000);
+      await openFile(page, path.isAbsolute(file) ? file : path.join(FIX, file), 120000);
       const orient = await page.evaluate(() => window.__app.preparePrint());
       const out = path.join(OUT, name + '.pdf');
       await page.pdf({ path: out, format: 'A4', landscape: orient === 'landscape', printBackground: true, margin: { top: '10mm', bottom: '10mm', left: '10mm', right: '10mm' } });
@@ -417,9 +450,8 @@ const tests = {
     };
     let g = await grab('sample.hwpx', 'save-hwpx');
     rec('PDF저장', '한글(.hwpx) → PDF', g.pages >= 1 && g.has('END-OF-HWPX') && g.has('칸3-3'), `${g.pages}쪽, ${Math.round(g.size / 1024)}KB`);
-    const hdir = path.join(FIX, 'hwp');
-    g = await grab('hwp/' + fs.readdirSync(hdir).find((f) => f.endsWith('kaist_kaist-585.hwp')), 'save-hwp');
-    rec('PDF저장', '한글(.hwp) → PDF, 표 포함', g.pages >= 1 && g.has('학적팀'), `${g.pages}쪽, ${Math.round(g.size / 1024)}KB`);
+    g = await grab(path.join(HWPF, 'table.hwp'), 'save-hwp');
+    rec('PDF저장', '한글(.hwp) → PDF, 표 포함', g.pages >= 1 && g.has('학적팀') && g.has('END-OF-TABLE'), `${g.pages}쪽, ${Math.round(g.size / 1024)}KB`);
     g = await grab('complex.docx', 'save-docx');
     rec('PDF저장', '워드 → PDF, 쪽 나뉨', g.pages >= 2 && g.has('END-OF-DOCX') && g.has('병합된 셀'), `${g.pages}쪽, ${Math.round(g.size / 1024)}KB`);
     g = await grab('table-picture.pptx', 'save-pptx');
@@ -439,7 +471,7 @@ const tests = {
 
   async '다크모드'() {
     const { page } = await newPage({ scheme: 'dark' });
-    await openFile(page, path.join(FIX, 'hwp', fs.readdirSync(path.join(FIX, 'hwp')).find((f) => f.endsWith('kaist_kaist-585.hwp'))));
+    await openFile(page, path.join(HWPF, 'table.hwp'));
     const bg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
     rec('다크모드', '시스템 설정 따라 어두운 배경', bg !== 'rgb(244, 245, 247)', bg);
     await shot(page, 'dark-hwp');
