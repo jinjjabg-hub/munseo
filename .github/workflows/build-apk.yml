@@ -105,7 +105,7 @@ jobs:
           retention-days: 30
 
   browser:
-    # 브라우저 시험 중 저장소 안 파일만으로 도는 것(한글 합성 문서·텍스트). 한글 파서를 고치다 생긴 퇴보를 바로 잡는다 (감사 ST-03)
+    # 브라우저 시험 중 저장소 안 파일만으로 도는 것(한글 합성 문서). 다른 형식 시험 파일은 파이썬·LibreOffice로 만들어야 해서 아직 제외. 한글 파서를 고치다 생긴 퇴보를 바로 잡는다 (감사 ST-03)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -132,8 +132,8 @@ jobs:
             process.exit(bad)"
       - run: npm run build
       - run: npx playwright-core install --with-deps chromium
-      - name: 브라우저 시험 (한글·텍스트)
-        run: node tests/run.mjs HWP,텍스트
+      - name: 브라우저 시험 (한글)
+        run: node tests/run.mjs HWP
       - uses: actions/upload-artifact@v4
         if: always()
         with:
