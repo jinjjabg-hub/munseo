@@ -19,7 +19,13 @@ export async function open(container, buffer, ctx = {}) {
   const chunks = [];
   for (let i = 0; i < text.length; ) {
     let end = Math.min(text.length, i + CHUNK);
-    if (end < text.length) { const nl = text.indexOf('\n', end); end = nl < 0 ? text.length : nl + 1; }
+    if (end < text.length) {
+      // 가까운 줄바꿈에서 자른다. 줄바꿈이 멀거나 없으면(한 줄짜리 큰 파일) 그 자리에서 자른다:
+      // 남은 전체를 한 덩어리로 그리면 레이아웃 한 번에 수십 초 멈춘다 (감사 ST-01)
+      const nl = text.indexOf('\n', end);
+      if (nl >= 0 && nl - end < CHUNK) end = nl + 1;
+      else if (/[\uD800-\uDBFF]/.test(text[end - 1])) end -= 1; // 이모지 등 두 칸짜리 글자를 반으로 가르지 않게
+    }
     chunks.push(text.slice(i, end));
     i = end;
   }
