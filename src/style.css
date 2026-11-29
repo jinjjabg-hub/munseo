@@ -61,6 +61,8 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
 .hw-label { font-size: .78em; font-weight: 700; color: var(--muted); margin-right: .4em; }
 .hw-obj { color: var(--muted); font-size: .9em; }
 .hw-obj code { white-space: pre-wrap; }
+.hw-pic { margin: .6em 0; text-align: center; }
+.hw-pic img { max-width: 100%; height: auto; }
 
 /* 쪽(종이) 형태: 워드·파워포인트 — 어두운 화면에서도 종이는 흰색 */
 .pages-wrap { width: max-content; min-width: 100%; transform-origin: 0 0; }

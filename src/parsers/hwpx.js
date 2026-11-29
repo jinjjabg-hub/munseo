@@ -1,7 +1,26 @@
-// 한글 .hwpx(OWPML, zip+XML) 읽기 — 글자 중심, 표는 칸 구조까지
+// 한글 .hwpx(OWPML, zip+XML) 읽기 — 글자 중심, 표는 칸 구조까지, 문서 안에 든 그림
 import JSZip from 'jszip';
 import { corrupt, encrypted } from '../errors.js';
-import { footersLast } from './hwp.js';
+import { footersLast, IMAGE_MIME } from './hwp.js';
+
+// 문서를 읽는 동안 그림 id → {ext, data} 를 돌려줄 표. parseHwpx 가 채운다
+let bins = new Map();
+
+// <hp:pic> → 그림 블록. <hc:img binaryItemIDRef="image1">, 크기는 <hp:curSz>/<hp:sz> (HWPUNIT, 75 = 1px)
+function picBlock(pic) {
+  const all = pic.getElementsByTagName('*');
+  let ref = null, w = 0, h = 0;
+  for (const e of all) {
+    if (lname(e) === 'img' && !ref) ref = e.getAttribute('binaryItemIDRef');
+    if ((lname(e) === 'curSz' || lname(e) === 'sz') && !w) { w = Math.round(+e.getAttribute('width') / 75); h = Math.round(+e.getAttribute('height') / 75); }
+  }
+  const bin = ref && bins.get(ref);
+  if (!bin) return { t: 'obj', label: '그림' };
+  const mime = IMAGE_MIME[bin.ext];
+  if (!mime) return { t: 'obj', label: `그림 (${bin.ext.toUpperCase() || '알 수 없는'} 형식은 아직 못 보여줘요)` };
+  const ok = (v) => v > 0 && v < 5000;
+  return { t: 'img', mime, data: bin.data, w: ok(w) && ok(h) ? w : 0, h: ok(w) && ok(h) ? h : 0 };
+}
 
 const kids = (el) => Array.from(el.children);
 const lname = (el) => el.localName;
@@ -88,7 +107,7 @@ function paraBlocks(p) {
           break;
         case 'pic':
           if (!blank(text)) flush(false);
-          blocks.push({ t: 'obj', label: '그림' });
+          blocks.push(picBlock(c));
           break;
         case 'equation': {
           const sc = kids(c).find((e) => lname(e) === 'script');
@@ -134,6 +153,7 @@ export async function parseHwpx(input) {
     .filter((x) => x.m)
     .sort((a, b) => +a.m[1] - +b.m[1]);
   if (!names.length) throw corrupt('한글(hwpx) 본문을 찾지 못했어요.');
+  bins = await loadBins(zip);
   const blocks = [];
   for (const { n } of names) {
     const xml = await zip.file(n).async('string');
@@ -141,5 +161,27 @@ export async function parseHwpx(input) {
     if (doc.getElementsByTagName('parsererror').length) throw corrupt('한글(hwpx) 본문을 읽지 못했어요.');
     for (const p of kids(doc.documentElement).filter((e) => lname(e) === 'p')) blocks.push(...paraBlocks(p));
   }
+  bins = new Map();
   return { format: 'hwpx', blocks: footersLast(blocks) };
+}
+
+// Contents/content.hpf 의 목록(<opf:item id href>)에서 BinData/ 아래 그림을 읽어 둔다. 실패해도 글자는 열리게 빈 표
+async function loadBins(zip) {
+  const map = new Map();
+  try {
+    const hpf = zip.file(/content\.hpf$/i)[0];
+    if (!hpf) return map;
+    const doc = new DOMParser().parseFromString(await hpf.async('string'), 'application/xml');
+    for (const it of doc.getElementsByTagName('*')) {
+      if (lname(it) !== 'item') continue;
+      const id = it.getAttribute('id'), href = it.getAttribute('href') || '';
+      if (!id || !/^BinData\//i.test(href)) continue;
+      const f = zip.file(href) || zip.file(href.replace(/^\.?\//, ''));
+      if (!f) continue;
+      map.set(id, { ext: (href.split('.').pop() || '').toLowerCase(), data: await f.async('uint8array') });
+    }
+  } catch {
+    /* 그림 목록을 못 읽으면 그림 자리만 표시 */
+  }
+  return map;
 }

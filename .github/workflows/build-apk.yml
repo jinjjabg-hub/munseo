@@ -126,7 +126,7 @@ jobs:
             for(const f of fs.readdirSync('tests/hwp-fixtures')){
               const now=fs.readFileSync('tests/hwp-fixtures/'+f);
               const old=execSync('git show HEAD:tests/hwp-fixtures/'+f,{maxBuffer:1<<26});
-              const same=f.endsWith('garbage.hwp')?now.equals(old):dump(now)===dump(old);
+              const same=f.endsWith('.hwp')&&!f.endsWith('garbage.hwp')?dump(now)===dump(old):now.equals(old);
               if(!same){console.log('::error::'+f+' 가 tools/make-hwp-fixtures.mjs 결과와 다릅니다');bad=1}
             }
             process.exit(bad)"

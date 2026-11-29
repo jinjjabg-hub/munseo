@@ -7,7 +7,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import CFB from 'cfb';
-import { deflateRaw } from 'pako';
+import { deflateRaw, deflate } from 'pako';
+import JSZip from 'jszip';
 
 const OUT = path.resolve(import.meta.dirname, '../tests/hwp-fixtures');
 fs.mkdirSync(OUT, { recursive: true });
@@ -44,13 +45,13 @@ function para(level, ...parts) {
 }
 const listHeader = (level, n, extra = Buffer.alloc(0)) => rec(TAG.LIST_HEADER, level, Buffer.concat([u16(n), u32(0), u16(0), extra]));
 
-// 표: cells = [{r,c,rs,cs,text}]
+// 표: cells = [{r,c,rs,cs,text}] (text 대신 parts 로 그림 등 컨트롤도 넣을 수 있다)
 const table = (rows, cols, cells) => ({
   code: 11,
   make: (lv) => Buffer.concat([
     rec(TAG.CTRL_HEADER, lv, Buffer.concat([ctrlId('tbl '), Buffer.alloc(40)])),
     rec(TAG.TABLE, lv + 1, Buffer.concat([u32(0), u16(rows, cols), Buffer.alloc(10)])),
-    ...cells.flatMap((c) => [listHeader(lv + 1, 1, Buffer.concat([u16(c.c, c.r, c.cs || 1, c.rs || 1), Buffer.alloc(20)])), para(lv + 1, c.text)]),
+    ...cells.flatMap((c) => [listHeader(lv + 1, 1, Buffer.concat([u16(c.c, c.r, c.cs || 1, c.rs || 1), Buffer.alloc(20)])), para(lv + 1, ...(c.parts || [c.text]))]),
   ]),
 });
 // 머리말·꼬리말·각주: 목록 머리 + 문단
@@ -65,15 +66,16 @@ const equation = (script) => ({
     rec(TAG.EQEDIT, lv + 1, Buffer.concat([u32(0), u16(script.length), utf16(script)])),
   ]),
 });
-// 그림 개체: 그리기 개체(gso) 아래 그림 레코드. binId는 BinData 저장소 번호(1부터)
-const picture = (binId) => ({
+// 그림 개체: 그리기 개체(gso) 아래 그림 레코드. binId는 BinData 저장소 번호(1부터), w·h는 화면 px
+const picture = (binId, w = 0, h = 0) => ({
   code: 11,
   make: (lv) => {
     // 테두리 색·굵기·속성(12) + 네 꼭짓점(32) + 자르기(16) + 안쪽 여백(8) 뒤에 그림 정보: 밝기·대비·효과(3), BinItem ID(2)
     const pic = Buffer.alloc(73);
     pic.writeUInt16LE(binId, 71);
     return Buffer.concat([
-      rec(TAG.CTRL_HEADER, lv, Buffer.concat([ctrlId('gso '), Buffer.alloc(40)])),
+      // 개체 공통 속성: 속성, 세로·가로 위치, 너비, 높이 (HWPUNIT, 1px = 75)
+      rec(TAG.CTRL_HEADER, lv, Buffer.concat([ctrlId('gso '), u32(0, 0, 0, w * 75, h * 75), Buffer.alloc(24)])),
       rec(TAG.SHAPE_COMPONENT, lv + 1, Buffer.concat([ctrlId('$pic'), ctrlId('$pic'), Buffer.alloc(40)])),
       rec(TAG.PICTURE, lv + 2, pic),
     ]);
@@ -89,8 +91,19 @@ const textBox = (text) => ({
   ]),
 });
 
-// 1×1 빨간 점 PNG (그림 저장소 시험용)
-const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==', 'base64');
+// 한 가지 색으로 칠한 PNG (그림 저장소 시험용). 시험은 그림의 크기·색으로 제대로 그려졌는지 본다
+const CRC = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+const crc32 = (b) => { let c = 0xffffffff; for (const x of b) c = CRC[(c ^ x) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+function makePng(w, h, [r, g, b]) {
+  const chunk = (type, data) => { const t = Buffer.concat([Buffer.from(type, 'latin1'), data]); return Buffer.concat([u32be(data.length), t, u32be(crc32(t))]); };
+  const u32be = (v) => { const x = Buffer.alloc(4); x.writeUInt32BE(v >>> 0); return x; };
+  const raw = Buffer.alloc((w * 3 + 1) * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) raw.set([r, g, b], y * (w * 3 + 1) + 1 + x * 3);
+  const ihdr = Buffer.concat([u32be(w), u32be(h), Buffer.from([8, 2, 0, 0, 0])]);
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', Buffer.from(deflate(raw))), chunk('IEND', Buffer.alloc(0))]);
+}
+const RED = makePng(40, 20, [220, 30, 30]);
+const BLUE = makePng(30, 30, [30, 60, 220]);
 
 // DocInfo: 그림 저장소 목록(BIN_DATA, 태그 0x12). 속성 1 = 문서 안에 넣은(embedding) 그림, 이어서 저장소 번호와 확장자
 const docInfo = (bins) => Buffer.concat(bins.map(([file], i) => {
@@ -143,10 +156,27 @@ write('objects.hwp', [Buffer.concat([
   para(0, 'END-OF-OBJECTS'),
 ])]);
 
-// 5) 그림: 본문 사이에 그림 개체 + BinData 저장소에 PNG (그림 표시 작업 FN-19 용)
+// 5) 그림: 본문 사이 그림(200×100px로 표시), 표 칸 안 그림, 못 그리는 형식(WMF), 저장소에 없는 그림 (FN-19)
 write('picture.hwp', [Buffer.concat([
-  para(0, '그림 앞 문단'), para(0, picture(1)), para(0, '그림 뒤 문단 END-OF-PICTURE'),
-])], { bins: [['BIN0001.png', PNG]] });
+  para(0, '그림 앞 문단'), para(0, picture(1, 200, 100)),
+  para(0, table(1, 2, [{ r: 0, c: 0, text: '표 안 그림 →' }, { r: 0, c: 1, parts: [picture(2)] }])),
+  para(0, '그림 뒤 문단 END-OF-PICTURE'),
+  para(0, '못 그리는 형식: ', picture(3)), para(0, '없는 그림: ', picture(9)),
+])], { bins: [['BIN0001.png', RED], ['BIN0002.png', BLUE], ['BIN0003.wmf', Buffer.from('not really wmf')]] });
+
+// 5-2) .hwpx 그림: content.hpf 목록 → BinData/image1.png
+{
+  const zip = new JSZip();
+  zip.file('mimetype', 'application/hwp+zip', { compression: 'STORE' });
+  zip.file('Contents/content.hpf', `<?xml version="1.0" encoding="UTF-8"?><opf:package xmlns:opf="http://www.idpf.org/2007/opf/"><opf:manifest><opf:item id="section0" href="Contents/section0.xml" media-type="application/xml"/><opf:item id="image1" href="BinData/image1.png" media-type="image/png" isEmbeded="1"/></opf:manifest></opf:package>`);
+  zip.file('Contents/section0.xml', `<?xml version="1.0" encoding="UTF-8"?><hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section" xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph" xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core"><hp:p><hp:run><hp:t>HWPX 그림 앞 문단</hp:t></hp:run></hp:p><hp:p><hp:run><hp:pic><hp:curSz width="15000" height="7500"/><hc:img binaryItemIDRef="image1"/></hp:pic></hp:run></hp:p><hp:p><hp:run><hp:t>END-OF-HWPX-PICTURE</hp:t></hp:run></hp:p></hs:sec>`);
+  zip.file('BinData/image1.png', RED);
+  // 만들 때마다 같은 바이트가 되도록 파일 시각을 고정한다
+  for (const f of Object.values(zip.files)) f.date = new Date('2026-01-01T00:00:00Z');
+  const buf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  fs.writeFileSync(path.join(OUT, 'picture.hwpx'), buf);
+  console.log(`picture.hwpx ${buf.length}B`);
+}
 
 // 6) 큰 문서: 문단 2만 개 + 표 200개 (열기 속도 시험)
 {

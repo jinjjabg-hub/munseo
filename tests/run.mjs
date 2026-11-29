@@ -268,6 +268,30 @@ const tests = {
     const order = await page.evaluate(() => { const x = document.querySelector('.hw-doc').innerText; return x.indexOf('꼬리말 글자') > x.indexOf('END-OF-OBJECTS'); });
     rec('HWP', '꼬리말이 문서 끝에 나옴', order, order ? '끝' : '앞에 나옴');
     await shot(page, 'hwp-objects');
+    // 그림 (감사 FN-19): 문서 안에 든 PNG가 실제로 그려지는지 — 개수, 디코딩, 표시 크기, 가운데 점 색
+    const picInfo = () => page.evaluate(async () => {
+      const imgs = [...document.querySelectorAll('.hw-doc img')];
+      await Promise.all(imgs.map((i) => { i.loading = 'eager'; return i.decode().catch(() => {}); }));
+      return imgs.map((i) => {
+        const c = document.createElement('canvas'); c.width = i.naturalWidth; c.height = i.naturalHeight;
+        const g = c.getContext('2d'); g.drawImage(i, 0, 0);
+        const [r, gg, b] = i.naturalWidth ? g.getImageData(i.naturalWidth >> 1, i.naturalHeight >> 1, 1, 1).data : [0, 0, 0];
+        return { nw: i.naturalWidth, w: Math.round(i.getBoundingClientRect().width), rgb: [r, gg, b], inTable: !!i.closest('td') };
+      });
+    });
+    await openFile(page, path.join(HWPF, 'picture.hwp'));
+    let pics = await picInfo();
+    const red = (p) => p && p.rgb[0] > 180 && p.rgb[1] < 80 && p.rgb[2] < 80;
+    const blue = (p) => p && p.rgb[2] > 180 && p.rgb[0] < 80;
+    rec('HWP', '그림 표시: 본문 그림(200px)·표 칸 안 그림', pics.length === 2 && red(pics[0]) && pics[0].w === 200 && blue(pics[1]) && pics[1].inTable, JSON.stringify(pics));
+    const picText = await page.evaluate(() => document.querySelector('.hw-doc').innerText);
+    rec('HWP', '못 그리는 그림(WMF)·없는 그림은 자리 표시', /WMF 형식은 아직 못 보여줘요/.test(picText) && /없는 그림:\s*\[그림\]/.test(picText), picText.replace(/\s+/g, ' ').slice(0, 160));
+    await shot(page, 'hwp-picture');
+    await openFile(page, path.join(HWPF, 'picture.hwpx'));
+    pics = await picInfo();
+    const hxText = await page.evaluate(() => document.querySelector('.hw-doc').innerText);
+    rec('HWP', '그림 표시: .hwpx 그림(200px)', pics.length === 1 && red(pics[0]) && pics[0].w === 200 && /END-OF-HWPX-PICTURE/.test(hxText), JSON.stringify(pics));
+
     // 큰 문서 (문단 2만 개 + 표 200개)
     const b = await openFile(page, path.join(HWPF, 'big.hwp'), 60000);
     const bigEnd = b.error ? false : await page.waitForFunction(() => /END-OF-BIG/.test(document.querySelector('.hw-doc')?.textContent || ''), null, { timeout: 30000 }).then(() => true, () => false);
@@ -452,6 +476,8 @@ const tests = {
     rec('PDF저장', '한글(.hwpx) → PDF', g.pages >= 1 && g.has('END-OF-HWPX') && g.has('칸3-3'), `${g.pages}쪽, ${Math.round(g.size / 1024)}KB`);
     g = await grab(path.join(HWPF, 'table.hwp'), 'save-hwp');
     rec('PDF저장', '한글(.hwp) → PDF, 표 포함', g.pages >= 1 && g.has('학적팀') && g.has('END-OF-TABLE'), `${g.pages}쪽, ${Math.round(g.size / 1024)}KB`);
+    g = await grab(path.join(HWPF, 'picture.hwp'), 'save-hwp-picture');
+    rec('PDF저장', '그림 있는 한글(.hwp) → PDF', g.pages >= 1 && g.has('END-OF-PICTURE'), `${g.pages}쪽, ${Math.round(g.size / 1024)}KB`);
     g = await grab('complex.docx', 'save-docx');
     rec('PDF저장', '워드 → PDF, 쪽 나뉨', g.pages >= 2 && g.has('END-OF-DOCX') && g.has('병합된 셀'), `${g.pages}쪽, ${Math.round(g.size / 1024)}KB`);
     g = await grab('table-picture.pptx', 'save-pptx');

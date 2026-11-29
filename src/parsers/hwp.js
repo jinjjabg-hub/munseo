@@ -1,10 +1,11 @@
-// 한글 5.x(.hwp) 바이너리 파서 — 글자 중심 (표는 칸 구조까지, 서식·그림은 제외)
+// 한글 5.x(.hwp) 바이너리 파서 — 글자 중심 (표는 칸 구조까지, 그림은 문서 안에 든 것만, 서식은 제외)
 //
 // 문서 모델(blocks):
 //   {t:'p', text}                       문단
 //   {t:'table', rows, cols, cells:[{r,c,rs,cs,blocks}]}
 //   {t:'box', label, blocks}            머리말/꼬리말/각주/글상자 등
-//   {t:'obj', label, text?}             그림·수식
+//   {t:'obj', label, text?}             그림(못 그리는 형식)·수식
+//   {t:'img', mime, data, w?, h?}       그림 (w·h는 화면 px)
 import CFB from 'cfb';
 import { inflateRaw, inflate } from 'pako';
 import { corrupt, encrypted, ViewerError } from '../errors.js';
@@ -16,6 +17,7 @@ const TAG = {
   LIST_HEADER: 0x48,
   TABLE: 0x4d,
   PICTURE: 0x55,
+  BIN_DATA: 0x12,
   EQEDIT: 0x58,
 };
 
@@ -153,6 +155,39 @@ function hasTag(node, tag) {
   return node.kids.some((k) => k.tag === tag || hasTag(k, tag));
 }
 
+function findTag(node, tag) {
+  for (const k of node.kids) {
+    if (k.tag === tag) return k;
+    const f = findTag(k, tag);
+    if (f) return f;
+  }
+  return null;
+}
+
+// 문서를 읽는 동안 그림 저장소(BinData)를 찾아 줄 함수. parseHwp 가 정한다
+let getBin = () => null;
+
+export const IMAGE_MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', bmp: 'image/bmp', webp: 'image/webp' };
+const HWPUNIT_PER_PX = 75; // 1인치 = 7200 HWPUNIT = 96px
+
+// 그림 개체(gso 안 그림 레코드) → 그림 블록. 그림 정보의 BinItem ID는 오프셋 71 (HWP 5.0 규격 표 107)
+function pictureBlock(ctrl) {
+  const pic = findTag(ctrl, TAG.PICTURE);
+  if (!pic || pic.data.length < 73) return { t: 'obj', label: '그림' };
+  const id = pic.data[71] | (pic.data[72] << 8);
+  const bin = getBin(id);
+  if (!bin) return { t: 'obj', label: '그림' };
+  const mime = IMAGE_MIME[bin.ext];
+  if (!mime) return { t: 'obj', label: `그림 (${bin.ext.toUpperCase() || '알 수 없는'} 형식은 아직 못 보여줘요)` };
+  // 개체 공통 속성: ctrlId(4) 속성(4) 세로·가로 위치(8) 너비(4) 높이(4)
+  const d = ctrl.data;
+  const dv = new DataView(d.buffer, d.byteOffset, d.byteLength);
+  const w = d.length >= 24 ? Math.round(dv.getUint32(16, true) / HWPUNIT_PER_PX) : 0;
+  const h = d.length >= 24 ? Math.round(dv.getUint32(20, true) / HWPUNIT_PER_PX) : 0;
+  const ok = (v) => v > 0 && v < 5000;
+  return { t: 'img', mime, data: bin.data, w: ok(w) && ok(h) ? w : 0, h: ok(w) && ok(h) ? h : 0 };
+}
+
 function ctrlToBlocks(ctrl) {
   const id = ctrlId(ctrl.data);
   switch (id) {
@@ -161,7 +196,7 @@ function ctrlToBlocks(ctrl) {
     case 'gso ': {
       const inner = collectParas(ctrl);
       if (inner.some((b) => b.t !== 'p' || b.text.trim() !== '')) return [{ t: 'box', label: '', blocks: inner }];
-      return hasTag(ctrl, TAG.PICTURE) ? [{ t: 'obj', label: '그림' }] : [];
+      return hasTag(ctrl, TAG.PICTURE) ? [pictureBlock(ctrl)] : [];
     }
     case 'eqed': {
       const eq = ctrl.kids.find((k) => k.tag === TAG.EQEDIT);
@@ -252,6 +287,54 @@ export function footersLast(blocks) {
   return foot.length ? [...blocks.filter((b) => !foot.includes(b)), ...foot] : blocks;
 }
 
+// DocInfo 의 BIN_DATA 목록(나오는 순서가 1번부터의 BinItem ID) → BinData/BIN000N.확장자 스트림.
+// 그림 하나를 못 읽어도 문서 전체는 열려야 하므로 실패하면 null(자리 표시만)로 둔다.
+function binLoader(cfb, docCompressed) {
+  const items = [];
+  try {
+    const di = CFB.find(cfb, 'DocInfo');
+    if (!di) return () => null;
+    const data = decompress(u8of(di.content), docCompressed);
+    const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    let p = 0;
+    while (p + 4 <= data.length) {
+      const h = dv.getUint32(p, true);
+      p += 4;
+      let size = h >>> 20;
+      if (size === 0xfff) { size = dv.getUint32(p, true); p += 4; }
+      if ((h & 0x3ff) === TAG.BIN_DATA && size >= 2) {
+        const attr = dv.getUint16(p, true);
+        const type = attr & 0xf; // 0 바깥 파일 연결, 1 문서 안에 넣음, 2 OLE 저장소
+        const comp = (attr >> 4) & 0x3; // 0 문서 설정 따름, 1 압축, 2 압축 안 함
+        if (type === 0 || size < 6) items.push(null);
+        else {
+          const sid = dv.getUint16(p + 2, true);
+          const n = dv.getUint16(p + 4, true);
+          const ext = utf16(data, p + 6, n).toLowerCase();
+          items.push({ sid, ext, compressed: comp === 0 ? docCompressed : comp === 1 });
+        }
+      }
+      p += size;
+    }
+  } catch {
+    return () => null;
+  }
+  const paths = cfb.FullPaths.map((x) => x.toLowerCase());
+  return (id) => {
+    const it = items[id - 1];
+    if (!it || it.ext === 'ole') return null;
+    const name = `/bindata/bin${it.sid.toString(16).padStart(4, '0')}.${it.ext}`;
+    const i = paths.findIndex((x) => x.endsWith(name));
+    if (i < 0) return null;
+    const raw = u8of(cfb.FileIndex[i].content);
+    try {
+      return { ext: it.ext, data: decompress(raw, it.compressed) };
+    } catch {
+      return { ext: it.ext, data: raw }; // 압축 표시가 틀린 파일: 원본 그대로 시도
+    }
+  };
+}
+
 export function parseHwp(input) {
   const u8 = input instanceof Uint8Array ? input : new Uint8Array(input);
   let cfb;
@@ -279,6 +362,7 @@ export function parseHwp(input) {
   if (!sections.length) throw corrupt('본문을 찾지 못했어요.');
   sections.sort((a, b) => a.n - b.n);
 
+  getBin = binLoader(cfb, compressed);
   const blocks = [];
   try {
     for (const s of sections) {
@@ -290,6 +374,8 @@ export function parseHwp(input) {
   } catch (e) {
     if (e instanceof ViewerError) throw e;
     throw corrupt('한글 본문을 읽는 중 문제가 생겼어요. 파일이 손상됐을 수 있어요.');
+  } finally {
+    getBin = () => null;
   }
   return { format: 'hwp', blocks: footersLast(blocks) };
 }
