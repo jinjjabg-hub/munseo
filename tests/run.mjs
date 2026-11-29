@@ -23,7 +23,7 @@ const server = http.createServer((req, res) => {
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const ORIGIN = `http://127.0.0.1:${server.address().port}`;
 
-const exe = fs.readdirSync('/opt/pw-browsers').filter((d) => /^chromium-\d+$/.test(d)).map((d) => `/opt/pw-browsers/${d}/chrome-linux/chrome`).find((p) => fs.existsSync(p));
+const exe = fs.readdirSync('/opt/pw-browsers').filter((d) => /^chromium-\d+$/.test(d)).flatMap((d) => [`/opt/pw-browsers/${d}/chrome-linux/chrome`, `/opt/pw-browsers/${d}/chrome-linux64/chrome`]).find((p) => fs.existsSync(p));
 const browser = await chromium.launch({ executablePath: exe, args: ['--no-sandbox', '--disable-gpu'] });
 
 const rows = [];
@@ -321,6 +321,15 @@ const tests = {
     const t0 = Date.now();
     const b = await openFile(page, big);
     rec('텍스트', `큰 텍스트(${(fs.statSync(big).size / 1e6).toFixed(1)}MB) 첫 화면 (CPU 보통)`, !b.error && b.perf.openMs < 1500, `앱이 연 시간 ${b.perf.openMs}ms (시험 도구 대기 포함 ${Date.now() - t0}ms)`);
+    // 줄바꿈이 하나도 없는 큰 텍스트(압축된 JSON·로그 등): 예전엔 한 덩어리로 그려 앱이 멈췄다 (감사 ST-01)
+    const oneLine = path.join(OUT, '_oneline.txt');
+    fs.writeFileSync(oneLine, '한글ABC😀'.repeat(200000) + 'END-OF-ONELINE');
+    const t1 = Date.now();
+    const o = await openFile(page, oneLine, 20000).catch((e) => ({ error: '열기 시간 초과: ' + e.message.slice(0, 60), perf: {} }));
+    const tail = o.error ? false : await page.waitForFunction(() => /END-OF-ONELINE/.test(document.querySelector('.txt-doc')?.textContent || ''), null, { timeout: 20000 }).then(() => true, () => false);
+    const broken = o.error ? true : await page.evaluate(() => /�/.test(document.querySelector('.txt-doc').textContent));
+    rec('텍스트', `줄바꿈 없는 큰 텍스트(${(fs.statSync(oneLine).size / 1e6).toFixed(1)}MB) 첫 화면`, !o.error && o.perf.openMs < 1500, o.error || `앱이 연 시간 ${o.perf.openMs}ms (시험 도구 대기 포함 ${Date.now() - t1}ms)`);
+    rec('텍스트', '줄바꿈 없는 큰 텍스트 끝까지·글자 안 깨짐', tail && !broken, `끝 표시 ${tail ? '예' : '아니오'}, 깨진 글자 ${broken ? '있음' : '없음'}`);
     await page.context().close();
   },
 
