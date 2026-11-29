@@ -184,22 +184,10 @@ def make_protected():
         office = msoffcrypto.OfficeFile(f)
         with open(os.path.join(OUT, 'encrypted.docx'), 'wb') as o:
             office.encrypt('pw1234', o)
-    # 암호/배포용 표시 .hwp: 실제 .hwp의 FileHeader 속성 비트만 켠 것
-    src = os.path.join(REAL_HWP, 'naver', 'fax.hwp')
-    if os.path.exists(src):
-        b = bytearray(open(src, 'rb').read())
-        # FileHeader 서명이 파일 안에 여러 번 나올 수 있어 모두 고친다
-        pos = [m.start() for m in re.finditer(re.escape(b'HWP Document File'), bytes(b))]
-        for name, bit in (('encrypted.hwp', 0x2), ('distribution.hwp', 0x4)):
-            c = bytearray(b)
-            for i in pos:
-                flags = struct.unpack_from('<I', c, i + 36)[0]
-                struct.pack_into('<I', c, i + 36, flags | bit)
-            open(os.path.join(OUT, name), 'wb').write(c)
+    # 암호/배포용/깨진 .hwp 는 tests/hwp-fixtures/ 에 합성 파일로 들어 있다 (tools/make-hwp-fixtures.mjs)
     # 깨진 파일들
     data = open(os.path.join(OUT, 'complex.docx'), 'rb').read()
     open(os.path.join(OUT, 'truncated.docx'), 'wb').write(data[: len(data) // 3])
-    open(os.path.join(OUT, 'garbage.hwp'), 'wb').write(os.urandom(5000))
     open(os.path.join(OUT, 'garbage.pdf'), 'wb').write(b'%PDF-1.4\n' + os.urandom(3000))
     open(os.path.join(OUT, 'garbage.xlsx'), 'wb').write(b'PK\x03\x04' + os.urandom(3000))
     with zipfile.ZipFile(os.path.join(OUT, 'archive.zip'), 'w') as z:

@@ -104,6 +104,43 @@ jobs:
           path: dist/
           retention-days: 30
 
+  browser:
+    # 브라우저 시험 중 저장소 안 파일만으로 도는 것(한글 합성 문서). 다른 형식 시험 파일은 파이썬·LibreOffice로 만들어야 해서 아직 제외. 한글 파서를 고치다 생긴 퇴보를 바로 잡는다 (감사 ST-03)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: 합성 한글 시험 파일이 생성기와 같은지
+        run: |
+          node tools/make-hwp-fixtures.mjs > /dev/null
+          node -e "
+            const fs=require('fs'),CFB=require('cfb'),{execSync}=require('child_process');
+            // CFB 파일은 만들 때마다 시각이 달라 바이트 비교 대신 안의 내용(스트림)을 비교한다
+            const dump=(b)=>{const c=CFB.read(b,{type:'buffer'});return c.FullPaths.map((p,i)=>p+':'+Buffer.from(c.FileIndex[i].content||[]).toString('hex')).sort().join('\n')};
+            let bad=0;
+            for(const f of fs.readdirSync('tests/hwp-fixtures')){
+              const now=fs.readFileSync('tests/hwp-fixtures/'+f);
+              const old=execSync('git show HEAD:tests/hwp-fixtures/'+f,{maxBuffer:1<<26});
+              const same=f.endsWith('garbage.hwp')?now.equals(old):dump(now)===dump(old);
+              if(!same){console.log('::error::'+f+' 가 tools/make-hwp-fixtures.mjs 결과와 다릅니다');bad=1}
+            }
+            process.exit(bad)"
+      - run: npm run build
+      - run: npx playwright-core install --with-deps chromium
+      - name: 브라우저 시험 (한글)
+        run: node tests/run.mjs HWP
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: browser-test-results
+          path: test-results/
+          retention-days: 30
+
   smoke:
     needs: build
     runs-on: ubuntu-latest
@@ -138,7 +175,7 @@ jobs:
           retention-days: 30
 
   release:
-    needs: [build, smoke]
+    needs: [build, browser, smoke]
     # 릴리스(폰에 설치하는 APK)는 정본 브랜치에서만 만든다. 다른 브랜치는 빌드·시험만 (감사 AR-01 일부)
     if: needs.build.outputs.signed == 'true' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/claude/funny-hamilton-yf8ke8')
     runs-on: ubuntu-latest
