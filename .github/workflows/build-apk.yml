@@ -139,7 +139,8 @@ jobs:
 
   release:
     needs: [build, smoke]
-    if: needs.build.outputs.signed == 'true'
+    # 릴리스(폰에 설치하는 APK)는 정본 브랜치에서만 만든다. 다른 브랜치는 빌드·시험만 (감사 AR-01 일부)
+    if: needs.build.outputs.signed == 'true' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/claude/funny-hamilton-yf8ke8')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
