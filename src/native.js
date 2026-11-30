@@ -22,9 +22,7 @@ export async function listenNativeOpen(handler) {
       path: info.path,
       getBuffer: async () => {
         if (info.error) throw new ViewerError('corrupt', info.error);
-        const res = await fetch(Capacitor.convertFileSrc('file://' + info.path));
-        if (!res.ok) throw new Error('파일을 읽지 못했어요.');
-        return res.arrayBuffer();
+        return readPath(info.path);
       },
     });
   };
@@ -34,6 +32,13 @@ export async function listenNativeOpen(handler) {
   } catch {
     /* 대기 중인 파일 없음 */
   }
+}
+
+// 앱 캐시 안 파일을 읽는다
+export async function readPath(path) {
+  const res = await fetch(Capacitor.convertFileSrc('file://' + path));
+  if (!res.ok) throw new Error('파일을 읽지 못했어요.');
+  return res.arrayBuffer();
 }
 
 // 파일 앱(문서 선택 화면)을 열어 고른다. 고른 파일은 listenNativeOpen 으로 들어온다.

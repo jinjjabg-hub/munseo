@@ -2,7 +2,7 @@ import './polyfills.js';
 import './style.css';
 import { detect, humanSize } from './format.js';
 import { ViewerError } from './errors.js';
-import { FileOpen, isNative, listenNativeOpen, pickNative, printToPdf, saveToDocuments, sharePath, shareOriginal } from './native.js';
+import { FileOpen, isNative, listenNativeOpen, pickNative, printToPdf, readPath, saveToDocuments, sharePath, shareOriginal } from './native.js';
 
 const $ = (id) => document.getElementById(id);
 const els = {
@@ -10,6 +10,7 @@ const els = {
   empty: $('empty'), loading: $('loading'), loadingText: $('loading-text'),
   error: $('error'), errorText: $('error-text'), viewer: $('viewer'), picker: $('picker'),
   btnSearch: $('btn-search'), btnSave: $('btn-save'), btnShare: $('btn-share'),
+  btnPreview: $('btn-preview'), btnBack: $('btn-back'),
   findbar: $('findbar'), findInput: $('find-input'), findCount: $('find-count'),
   msg: $('msg'), msgText: $('msg-text'), printRoot: $('print-root'),
 };
@@ -31,7 +32,7 @@ const LOADERS = {
 };
 
 let current = null; // 지금 열린 뷰어
-let currentDoc = null; // { name, kind, path }
+let currentDoc = null; // { name, kind, path, converted, source }
 let token = 0;
 
 function show(which) {
@@ -68,7 +69,8 @@ function showError(e) {
 }
 
 // ---------------- 문서 열기 ----------------
-async function openDocument({ name, size, path, getBuffer }) {
+// converted: 이 앱이 다른 문서를 PDF로 바꾼 결과 / source: 바꾸기 전 문서를 다시 여는 데 쓰는 값
+async function openDocument({ name, size, path, getBuffer, converted = false, source = null }) {
   const my = ++token;
   const t0 = performance.now();
   try {
@@ -104,7 +106,7 @@ async function openDocument({ name, size, path, getBuffer }) {
       return;
     }
     current = view;
-    currentDoc = { name, kind: fmt.kind, path };
+    currentDoc = { name, kind: fmt.kind, path, converted, source: converted ? source : { name, size, path, getBuffer } };
     updateTools(fmt);
     show('viewer');
     window.__perf = Object.assign(window.__perf || {}, { openMs: Math.round(performance.now() - t0), kind: fmt.kind });
@@ -117,12 +119,17 @@ async function openDocument({ name, size, path, getBuffer }) {
   }
 }
 
-// 형식에 맞는 도구만 보여준다: 검색 / (PDF가 아니면) PDF로 저장 / (PDF면) 공유
+// 형식에 맞는 도구만 보여준다.
+// 폰: 워드 등 → "PDF로 보기" → PDF 화면에서 "PDF로 저장"·"공유"·"원래 문서"
+// 브라우저(시험용): 워드 등 → "PDF로 저장"(인쇄 창)
 function updateTools(fmt) {
+  const converted = currentDoc.converted;
   els.btnSearch.hidden = !current.search;
-  els.btnSave.hidden = !current.printable;
+  els.btnPreview.hidden = !(isNative && current.printable);
+  els.btnSave.hidden = isNative ? !converted : !current.printable;
   els.btnShare.hidden = !(fmt.kind === 'pdf' && isNative && currentDoc.path);
-  const any = !els.btnSearch.hidden || !els.btnSave.hidden || !els.btnShare.hidden || els.actions.children.length > 0;
+  els.btnBack.hidden = !converted;
+  const any = [els.btnSearch, els.btnPreview, els.btnSave, els.btnShare, els.btnBack].some((b) => !b.hidden) || els.actions.children.length > 0;
   els.tools.hidden = !any;
 }
 // 뷰어가 도구 버튼(워드의 읽기 모드 등)을 나중에 바꿀 수 있다
@@ -212,7 +219,7 @@ const settle = async (root) => {
 const safeBase = (name) => (name.replace(/\.[^.\\/]+$/, '').replace(/[\\/:*?"<>|\r\n]+/g, '_').trim() || '문서').slice(0, 80);
 
 let saving = false;
-async function savePdf({ share = true } = {}) {
+async function savePdf({ share = false } = {}) {
   if (!current || !current.print || saving) return null;
   saving = true;
   els.btnSave.disabled = true;
@@ -244,6 +251,53 @@ async function savePdf({ share = true } = {}) {
     saving = false;
   }
 }
+// 폰: 문서를 PDF로 바꿔 PDF 화면으로 보여준다 (아직 저장하지 않음)
+let previewing = false;
+async function previewPdf() {
+  if (!current || !current.print || previewing || !isNative) return null;
+  previewing = true;
+  els.btnPreview.disabled = true;
+  showMsg('PDF로 바꾸는 중이에요…');
+  const source = currentDoc.source;
+  const base = safeBase(currentDoc.name);
+  try {
+    const { node, orientation } = await current.print();
+    els.printRoot.replaceChildren(node);
+    await settle(els.printRoot);
+    const out = await printToPdf(base, orientation === 'landscape');
+    els.printRoot.replaceChildren();
+    hideMsg();
+    await openDocument({ name: base + '.pdf', size: out.size, path: out.path, converted: true, source, getBuffer: () => readPath(out.path) });
+    return out;
+  } catch (e) {
+    console.warn(e);
+    showMsg('PDF로 바꾸지 못했어요. ' + (e && e.message ? e.message : ''), true);
+    return null;
+  } finally {
+    els.printRoot.replaceChildren();
+    els.btnPreview.disabled = false;
+    previewing = false;
+  }
+}
+
+// 폰: 보고 있는 (바꾼) PDF를 Documents 폴더에 저장
+async function saveConverted() {
+  if (!currentDoc || !currentDoc.converted || saving) return null;
+  saving = true;
+  els.btnSave.disabled = true;
+  try {
+    const saved = await saveToDocuments(currentDoc.path, currentDoc.name);
+    showMsg(`저장했어요: ${saved.location}`);
+    return saved;
+  } catch (e) {
+    showMsg('PDF로 저장하지 못했어요. ' + (e && e.message ? e.message : ''), true);
+    return null;
+  } finally {
+    els.btnSave.disabled = false;
+    saving = false;
+  }
+}
+
 async function sharePdf() {
   if (!currentDoc || !currentDoc.path) return;
   try {
@@ -252,7 +306,9 @@ async function sharePdf() {
     showMsg('공유하지 못했어요. ' + (e && e.message ? e.message : ''), true);
   }
 }
-els.btnSave.addEventListener('click', () => savePdf());
+els.btnSave.addEventListener('click', () => (isNative ? saveConverted() : savePdf()));
+els.btnPreview.addEventListener('click', () => previewPdf());
+els.btnBack.addEventListener('click', () => { if (currentDoc && currentDoc.source) openDocument(currentDoc.source); });
 els.btnShare.addEventListener('click', sharePdf);
 
 // 다른 앱(파일 앱 등)에서 탭해서 열린 파일: 앱이 꺼져 있을 때도, 켜져 있을 때도 들어온다
@@ -266,6 +322,8 @@ window.__app = {
   next: () => step('next'),
   prev: () => step('prev'),
   savePdf,
+  previewPdf,
+  saveConverted,
   sharePdf,
   // 시험용: 인쇄용 내용을 만들어 화면 밖 print-root에 올려 둔다 (브라우저 PDF 출력으로 확인)
   preparePrint: async () => {
